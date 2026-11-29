@@ -2482,25 +2482,48 @@ class UnpaidCartBot(commands.Bot):
         self.tree.copy_global_to(guild=guild)
         try:
             await self.tree.sync(guild=guild)
-        except discord.Forbidden as exc:
-            raise RuntimeError(
-                f"Discord denied slash-command sync for GUILD_ID={GUILD_ID} (Missing Access). "
-                "Check that GUILD_ID is the server's ID and that this bot application is invited to that server "
-                "with both the bot and applications.commands OAuth2 scopes."
-            ) from exc
+        except discord.Forbidden:
+            print(
+                f"WARNING: Slash-command sync denied for GUILD_ID={GUILD_ID} (Missing Access). "
+                "Check the server ID and bot/application.commands invite scopes. "
+                "Continuing startup so member-role events can still run.",
+                flush=True,
+            )
 
     async def on_ready(self):
         print(f"Logged in as {self.user} ({self.user.id})", flush=True)
+        guild = self.get_guild(GUILD_ID)
+        if guild is None:
+            print(
+                f"WARNING: GUILD_ID={GUILD_ID} is not a server this bot has joined; auto-role cannot run.",
+                flush=True,
+            )
+        elif not CLIENT_ROLE_ID or guild.get_role(CLIENT_ROLE_ID) is None:
+            print(
+                f"WARNING: CLIENT_ROLE_ID={CLIENT_ROLE_ID} was not found in {guild.name}; check Render Environment.",
+                flush=True,
+            )
 
     async def on_member_join(self, member: discord.Member):
         if member.bot or member.guild.id != GUILD_ID:
             return
-        role = member.guild.get_role(CLIENT_ROLE_ID)
-        if role:
-            try:
-                await member.add_roles(role, reason="Auto client role")
-            except discord.HTTPException:
-                pass
+        role = member.guild.get_role(CLIENT_ROLE_ID) if CLIENT_ROLE_ID else None
+        if role is None:
+            print(
+                f"Auto-role skipped for {member.id}: CLIENT_ROLE_ID={CLIENT_ROLE_ID} was not found.",
+                flush=True,
+            )
+            return
+        try:
+            await member.add_roles(role, reason="Auto client role")
+            print(f"Auto-role assigned to new member {member.id}.", flush=True)
+        except discord.Forbidden:
+            print(
+                f"Auto-role failed for {member.id}: grant Manage Roles and move the bot role above {role.name}.",
+                flush=True,
+            )
+        except discord.HTTPException as exc:
+            print(f"Auto-role failed for {member.id}: Discord API error {exc.status}.", flush=True)
 
 
 bot = UnpaidCartBot()

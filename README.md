@@ -16,7 +16,7 @@ A crypto-only private shop and community bot for the Unpaid Cart server. It incl
    python bot.py
    ```
 
-5. In your server, run `/setup_panel` to publish the private help desk. Give the bot the `Manage Roles` permission and move its role above the member/seller roles if you want automatic role assignment.
+5. In your server, run `/setup_panel` to publish the private help desk. Give the bot the `Manage Roles` permission and move its role above the member/seller roles if you want automatic role assignment. For auto-role troubleshooting, also check that `CLIENT_ROLE_ID` and `GUILD_ID` in Render match your server, and enable **Server Members Intent** in the Discord Developer Portal.
 
 ## Main commands
 
