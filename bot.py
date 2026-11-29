@@ -22,7 +22,7 @@ def env_int(name: str) -> int:
 
 
 TOKEN = os.getenv("DISCORD_TOKEN")
-DATABASE_URL = os.getenv("DATABASE_URL")
+DATABASE_URL = (os.getenv("DATABASE_URL") or "").strip()
 GUILD_ID = env_int("GUILD_ID")
 STAFF_ROLE_ID = env_int("STAFF_ROLE_ID")
 CATEGORY_ID = env_int("TICKET_CATEGORY_ID")
@@ -1860,9 +1860,9 @@ def active_embed(gw, entries: int = 0) -> discord.Embed:
         f"**Winners:** {gw['winners']}",
         f"**Entries:** {entries}",
         f"**Ends:** {discord.utils.format_dt(ends, 'R')} ({discord.utils.format_dt(ends, 'f')})",
-        "**Requirements:** " + (", ".join(reqs) if reqs else "None, everyone can enter"),
+        "**Requirements (info only; not checked):** " + (", ".join(reqs) if reqs else "None"),
         "",
-        f"React with {GIVEAWAY_EMOJI} below to enter or remove your reaction to leave. Good luck!",
+        f"React with {GIVEAWAY_EMOJI} below to enter or remove your reaction to leave. Anyone can enter!",
     ]
     e = discord.Embed(title=gw["prize"], description="\n".join(lines), color=COLOR, timestamp=ends)
     e.set_footer(text=f"Giveaway #{gw['id']}  •  Ends")
@@ -1870,7 +1870,7 @@ def active_embed(gw, entries: int = 0) -> discord.Embed:
 
 
 def ended_embed(gw, winners, entries) -> discord.Embed:
-    mentions = " ".join(f"<@{w}>" for w in winners) if winners else "No valid entries"
+    mentions = " ".join(f"<@{w}>" for w in winners) if winners else "No participants"
     lines = [
         f"**Winner{'s' if len(winners) != 1 else ''}:** {mentions}",
         f"**Hosted by:** <@{gw['host_id']}>",
@@ -1927,23 +1927,6 @@ class Extras(commands.Cog):
             except discord.HTTPException:
                 return
         if not member or member.bot:
-            return
-        reason = None
-        if gw["required_role_id"] and not has_role(member, gw["required_role_id"]):
-            reason = f"You need the <@&{gw['required_role_id']}> role to enter this giveaway."
-        elif gw["min_invites"]:
-            active = (await invite_stats(member.id))["real"]
-            if active < gw["min_invites"]:
-                reason = f"You need {gw['min_invites']} active invites; your current count is {active}."
-        if reason:
-            channel = guild.get_channel(payload.channel_id)
-            try:
-                message = await channel.fetch_message(payload.message_id) if channel else None
-                if message:
-                    await message.remove_reaction(payload.emoji, member)
-                await member.send(f"{reason} The giveaway reaction was removed, so you are not entered.")
-            except discord.HTTPException:
-                pass
             return
         await db().execute(
             "INSERT INTO giveaway_entries(giveaway_id,user_id) VALUES($1,$2) ON CONFLICT DO NOTHING",
@@ -2211,12 +2194,6 @@ class Extras(commands.Cog):
             member = guild.get_member(uid)
             if not member:
                 continue
-            if gw["required_role_id"] and not has_role(member, gw["required_role_id"]):
-                continue
-            if gw["min_invites"]:
-                real = (await invite_stats(uid))["real"]
-                if real < gw["min_invites"]:
-                    continue
             eligible.append(uid)
         return random.sample(eligible, min(count, len(eligible)))
 
@@ -2268,7 +2245,7 @@ class Extras(commands.Cog):
                 f"Open an **Event & Giveaway Rewards** ticket or contact <@{gw['host_id']}> to claim your prize."
             )
         else:
-            text = f"No eligible entries for **{gw['prize']}**, so no winners were picked."
+            text = f"No one entered **{gw['prize']}**, so no winners were picked."
         try:
             if msg:
                 await channel.send(text, reference=msg)
@@ -2303,8 +2280,8 @@ class Extras(commands.Cog):
         prize="What are you giving away?",
         duration="How long it runs, e.g. 30s, 30m, 2h, 1d, 1d12h",
         winners="Number of winners",
-        required_role="Optional role required to enter",
-        min_invites="Optional minimum active invites (0 disables this requirement)",
+        required_role="Role requirement to display only; entries are not checked",
+        min_invites="Minimum active invites to display (not checked; 0 hides it)",
         channel="Where to post it (defaults to this channel)",
     )
     async def gw_start(
@@ -2370,7 +2347,7 @@ class Extras(commands.Cog):
         prev = list(gw["winner_ids"] or [])
         new = await self.pick(interaction.guild, gw, count, prev)
         if not new:
-            return await interaction.followup.send("No other eligible participants left to pick from.", ephemeral=True)
+            return await interaction.followup.send("No other participants left to pick from.", ephemeral=True)
         all_winners = prev + new
         await db().execute("UPDATE giveaways SET winner_ids=$1 WHERE id=$2", all_winners, giveaway_id)
 
@@ -2479,7 +2456,15 @@ class UnpaidCartBot(commands.Bot):
     async def setup_hook(self):
         global pool
         if not DATABASE_URL:
-            raise RuntimeError("DATABASE_URL is missing. Add your PostgreSQL URL to .env.")
+            raise RuntimeError("DATABASE_URL is missing. Add your PostgreSQL connection URI to the environment.")
+        db_scheme = DATABASE_URL.split(":", 1)[0].lower()
+        if db_scheme not in {"postgres", "postgresql"}:
+            raise RuntimeError(
+                "Invalid DATABASE_URL: expected a PostgreSQL connection URI beginning with "
+                "postgresql:// or postgres://. The URL currently begins with a non-PostgreSQL scheme; "
+                "for Supabase, click Connect in the project dashboard and copy a PostgreSQL database connection URI, "
+                "not the https:// project/API URL. Update DATABASE_URL in Render's Environment settings."
+            )
         if not GUILD_ID:
             raise RuntimeError("GUILD_ID is missing. Add your server ID to .env.")
         pool = await asyncpg.create_pool(
@@ -2495,7 +2480,14 @@ class UnpaidCartBot(commands.Bot):
 
         guild = discord.Object(id=GUILD_ID)
         self.tree.copy_global_to(guild=guild)
-        await self.tree.sync(guild=guild)
+        try:
+            await self.tree.sync(guild=guild)
+        except discord.Forbidden as exc:
+            raise RuntimeError(
+                f"Discord denied slash-command sync for GUILD_ID={GUILD_ID} (Missing Access). "
+                "Check that GUILD_ID is the server's ID and that this bot application is invited to that server "
+                "with both the bot and applications.commands OAuth2 scopes."
+            ) from exc
 
     async def on_ready(self):
         print(f"Logged in as {self.user} ({self.user.id})", flush=True)
