@@ -5,6 +5,8 @@ import math
 import os
 import random
 import re
+import aiohttp
+from decimal import Decimal, InvalidOperation
 from typing import Literal, Optional
 
 import asyncpg
@@ -37,6 +39,8 @@ SLOT_ROLE_ID = env_int("SLOT_ROLE_ID")
 CUSTOMER_ROLE_ID = env_int("CUSTOMER_ROLE_ID")
 CLIENT_ROLE_ID = env_int("CLIENT_ROLE_ID")
 ADMIN_IDS = {int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()}
+COMMAND_CHANNEL_ID = env_int("COMMAND_CHANNEL_ID") or 1576210940138103005
+EXCHANGE_CATEGORY_ID = env_int("EXCHANGE_CATEGORY_ID")
 CURRENCY = os.getenv("CURRENCY", "USD")
 PORT = int(os.getenv("PORT", "10000"))
 BRAND_NAME = os.getenv("BRAND_NAME", "Unpaid Cart")
@@ -47,6 +51,7 @@ GREEN = 0x34D399
 RED = 0xFB7185
 GREY = 0x514B5E
 GIVEAWAY_EMOJI = "<a:Giveaway:1576219710859776131>"
+TX_LOADING_EMOJI = "<a:loading:1577369833547505846>"
 MAX_TICKETS = 3
 LOW_STOCK = 2
 FAKE_DAYS = 90  # 3 months
@@ -87,6 +92,12 @@ CREATE TABLE IF NOT EXISTS giveaways(
 CREATE TABLE IF NOT EXISTS giveaway_entries(
     giveaway_id INTEGER NOT NULL, user_id BIGINT NOT NULL,
     PRIMARY KEY(giveaway_id, user_id));
+CREATE TABLE IF NOT EXISTS auto_replies(
+    id SERIAL PRIMARY KEY,
+    keywords TEXT[] NOT NULL,
+    response TEXT NOT NULL,
+    created_by BIGINT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now());
 CREATE TABLE IF NOT EXISTS slots(
     id SERIAL PRIMARY KEY,
     owner_id BIGINT NOT NULL,
@@ -198,6 +209,11 @@ def parse_ticket_topic(channel):
         parts = topic.split(":")
         try:
             return "slot", int(parts[2]), int(parts[1])
+        except (ValueError, IndexError):
+            return None, None, None
+    if topic.startswith("exchange-owner:"):
+        try:
+            return "exchange", int(topic.split(":", 1)[1]), None
         except (ValueError, IndexError):
             return None, None, None
     return None, None, None
@@ -555,6 +571,192 @@ class TicketPanel(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
         self.add_item(TicketSelect())
+
+
+async def ltc_usd_spot() -> Decimal:
+    timeout = aiohttp.ClientTimeout(total=8)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with session.get("https://api.coinbase.com/v2/prices/LTC-USD/spot") as response:
+            if response.status != 200:
+                raise RuntimeError("LTC spot quote is temporarily unavailable.")
+            payload = await response.json()
+    price = Decimal(str(payload["data"]["amount"]))
+    if not price.is_finite() or price <= 0:
+        raise RuntimeError("LTC spot quote was invalid.")
+    return price
+
+
+def display_decimal(value: Decimal, places: int = 8) -> str:
+    formatted = f"{value:,.{places}f}".rstrip("0").rstrip(".")
+    return formatted or "0"
+
+
+class ExchangePanelView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="Crypto → INR  ·  C2I", style=discord.ButtonStyle.primary, custom_id="exchange:c2i")
+    async def c2i(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(ExchangeRequestModal("c2i"))
+
+    @discord.ui.button(label="INR → Crypto  ·  I2C", style=discord.ButtonStyle.success, custom_id="exchange:i2c")
+    async def i2c(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(ExchangeRequestModal("i2c"))
+
+
+class ExchangeRequestModal(discord.ui.Modal):
+    def __init__(self, direction: str):
+        self.direction = direction
+        title = "Crypto to INR · C2I" if direction == "c2i" else "INR to Crypto · I2C"
+        super().__init__(title=title)
+        self.coin = discord.ui.TextInput(
+            label="Coin / token" if direction == "c2i" else "Coin (USDT or LTC)",
+            placeholder="Token symbol (example: BTC)" if direction == "c2i" else "USDT or LTC",
+            max_length=16,
+        )
+        self.amount = discord.ui.TextInput(
+            label="USD value to exchange" if direction == "c2i" else "INR amount",
+            placeholder="Example: 25",
+            max_length=24,
+        )
+        self.add_item(self.coin)
+        self.add_item(self.amount)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        coin = self.coin.value.strip().upper()
+        if not re.fullmatch(r"[A-Z0-9]{2,16}", coin):
+            return await interaction.response.send_message("Enter a valid coin/token symbol.", ephemeral=True)
+        if self.direction == "i2c" and coin not in {"USDT", "LTC"}:
+            return await interaction.response.send_message("Choose USDT or LTC.", ephemeral=True)
+        try:
+            amount = Decimal(self.amount.value.strip().replace(",", ""))
+        except InvalidOperation:
+            return await interaction.response.send_message("Enter a valid number.", ephemeral=True)
+        if not amount.is_finite() or amount <= 0 or amount > Decimal("100000000"):
+            return await interaction.response.send_message("Amount must be above 0 and no more than 100,000,000.", ephemeral=True)
+
+        await interaction.response.defer(ephemeral=True)
+        spot = None
+        try:
+            if coin == "LTC":
+                spot = await ltc_usd_spot()
+        except (aiohttp.ClientError, asyncio.TimeoutError, RuntimeError, KeyError, InvalidOperation):
+            return await interaction.followup.send(
+                "I couldn't get the live LTC/USD quote right now. Please try again in a moment.", ephemeral=True
+            )
+
+        if self.direction == "c2i":
+            usd_value = amount
+            crypto_units = usd_value / spot if coin == "LTC" and spot else (usd_value if coin == "USDT" else None)
+            output_inr = usd_value * Decimal("100")
+        else:
+            output_inr = amount
+            usd_value = output_inr / Decimal("100")
+            crypto_units = usd_value / spot if coin == "LTC" else usd_value
+
+        embed = discord.Embed(
+            title="Exchange Quote · Review",
+            description="Check the details, then confirm to open a private staff ticket. This is an estimate; no funds are moved automatically.",
+            color=COLOR,
+            timestamp=discord.utils.utcnow(),
+        )
+        embed.add_field(name="Direction", value="Crypto → INR (C2I)" if self.direction == "c2i" else "INR → Crypto (I2C)", inline=True)
+        embed.add_field(name="Coin", value=coin, inline=True)
+        if self.direction == "c2i":
+            embed.add_field(name="Entered value", value=f"${display_decimal(usd_value, 2)} USD", inline=True)
+            estimate = f"~{display_decimal(crypto_units)} {coin}" if crypto_units is not None else f"USD value of your {coin}"
+            embed.add_field(name="Crypto estimate", value=estimate, inline=True)
+            embed.add_field(name="Estimated INR", value=f"~₹{display_decimal(output_inr, 2)}", inline=True)
+        else:
+            embed.add_field(name="Entered amount", value=f"₹{display_decimal(output_inr, 2)} INR", inline=True)
+            embed.add_field(name="Estimated crypto", value=f"~{display_decimal(crypto_units)} {coin}", inline=True)
+            embed.add_field(name="USD equivalent", value=f"~${display_decimal(usd_value, 2)}", inline=True)
+        rate_note = f"  ·  LTC ≈ ${display_decimal(spot, 2)} USD" if spot else ("  ·  USDT ≈ $1 USD" if coin == "USDT" else f"  ·  {coin} USD value supplied by requester")
+        embed.add_field(name="Rate used", value="1 USD = ₹100" + rate_note, inline=False)
+        embed.set_footer(text="Final amount and network are confirmed by staff in your private ticket.")
+        await interaction.followup.send(
+            embed=embed,
+            view=ExchangeQuoteView(interaction.user.id, self.direction, coin, amount, crypto_units, output_inr, spot),
+            ephemeral=True,
+        )
+
+
+class ExchangeQuoteView(discord.ui.View):
+    def __init__(self, user_id: int, direction: str, coin: str, amount: Decimal, crypto_units: Optional[Decimal], inr: Decimal, spot: Optional[Decimal]):
+        super().__init__(timeout=300)
+        self.user_id = user_id
+        self.direction = direction
+        self.coin = coin
+        self.amount = amount
+        self.crypto_units = crypto_units
+        self.inr = inr
+        self.spot = spot
+
+    @discord.ui.button(label="Confirm & Open Ticket", style=discord.ButtonStyle.success)
+    async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.user_id:
+            return await interaction.response.send_message("This quote belongs to another member.", ephemeral=True)
+        guild = interaction.guild
+        if not guild:
+            return await interaction.response.send_message("Open this exchange flow in the server.", ephemeral=True)
+        if count_user_open_tickets(guild, self.user_id) >= MAX_TICKETS:
+            return await interaction.response.send_message(
+                f"You already have {MAX_TICKETS} open tickets. Close one before opening an exchange request.", ephemeral=True
+            )
+        await interaction.response.defer(ephemeral=True)
+        category_id = EXCHANGE_CATEGORY_ID or CATEGORY_ID
+        category = guild.get_channel(category_id) if category_id else None
+        staff_role = guild.get_role(STAFF_ROLE_ID) if STAFF_ROLE_ID else None
+        perms = dict(view_channel=True, send_messages=True, attach_files=True, read_message_history=True)
+        overwrites = {
+            guild.default_role: discord.PermissionOverwrite(view_channel=False),
+            interaction.user: discord.PermissionOverwrite(**perms),
+            guild.me: discord.PermissionOverwrite(manage_channels=True, manage_permissions=True, **perms),
+        }
+        if staff_role:
+            overwrites[staff_role] = discord.PermissionOverwrite(**perms)
+        direction_label = "c2i" if self.direction == "c2i" else "i2c"
+        try:
+            channel = await guild.create_text_channel(
+                name=f"exchange-{direction_label}-{slugify(interaction.user.name)}-{random.randint(100, 999)}"[:90],
+                category=category if isinstance(category, discord.CategoryChannel) else None,
+                topic=f"exchange-owner:{self.user_id}",
+                overwrites=overwrites,
+                reason="Member confirmed an exchange estimate",
+            )
+        except discord.Forbidden:
+            return await interaction.edit_original_response(content="I couldn't create the ticket. Staff need to check my Manage Channels permission.", embed=None, view=None)
+        except discord.HTTPException:
+            return await interaction.edit_original_response(content="Discord couldn't create the ticket just now. Please try again.", embed=None, view=None)
+
+        embed = discord.Embed(
+            title="Exchange Request · Staff Review",
+            description=f"{interaction.user.mention} confirmed this estimate. Staff will review the details and agree the final amount and network here. **No transfer is automated.**",
+            color=COLOR,
+            timestamp=discord.utils.utcnow(),
+        )
+        embed.add_field(name="Direction", value="Crypto → INR (C2I)" if self.direction == "c2i" else "INR → Crypto (I2C)", inline=True)
+        embed.add_field(name="Coin", value=self.coin, inline=True)
+        if self.direction == "c2i":
+            embed.add_field(name="Entered USD value", value=f"${display_decimal(self.amount, 2)}", inline=True)
+            estimate = f"~{display_decimal(self.crypto_units)} {self.coin}" if self.crypto_units is not None else f"USD value of {self.coin}, as entered"
+            embed.add_field(name="Crypto estimate", value=estimate, inline=True)
+            embed.add_field(name="Estimated INR", value=f"~₹{display_decimal(self.inr, 2)}", inline=True)
+        else:
+            embed.add_field(name="Entered INR", value=f"₹{display_decimal(self.amount, 2)}", inline=True)
+            embed.add_field(name="Estimated crypto", value=f"~{display_decimal(self.crypto_units)} {self.coin}", inline=True)
+            embed.add_field(name="USD equivalent", value=f"~${display_decimal(self.inr / Decimal('100'), 2)}", inline=True)
+        rate_note = f"  ·  LTC ≈ ${display_decimal(self.spot, 2)} USD" if self.spot else ("  ·  USDT ≈ $1 USD" if self.coin == "USDT" else f"  ·  {self.coin} USD value supplied by requester")
+        embed.add_field(name="Rate", value="1 USD = ₹100" + rate_note, inline=False)
+        ping = f"{interaction.user.mention} {staff_role.mention if staff_role else ''}".strip()
+        await channel.send(content=ping, embed=embed, view=TicketControls())
+        await interaction.edit_original_response(content=f"Exchange ticket opened: {channel.mention}", embed=None, view=None)
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.user_id:
+            return await interaction.response.send_message("This quote belongs to another member.", ephemeral=True)
+        await interaction.response.edit_message(content="Quote cancelled. No ticket was opened.", embed=None, view=None)
 
 
 # -------------------------------------------------------------------- slots
@@ -1900,12 +2102,53 @@ class Extras(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self.invite_cache = {}
+        self.reply_cooldowns = {}
 
     async def cog_load(self):
         self.giveaway_loop.start()
 
     async def cog_unload(self):
         self.giveaway_loop.cancel()
+
+    @commands.Cog.listener()
+    async def on_message(self, message: discord.Message):
+        if not message.guild or message.author.bot or not message.content.strip():
+            return
+        prefix = self.bot.command_prefix
+        if isinstance(prefix, str) and message.content.startswith(prefix):
+            return
+        text = message.content.casefold()
+        try:
+            rules = await db().fetch("SELECT id, keywords, response FROM auto_replies ORDER BY id")
+        except Exception as exc:
+            print(f"Auto-reply lookup failed: {exc!r}", flush=True)
+            return
+        response = None
+        rule_id = None
+        for rule in rules:
+            if any(keyword.casefold() in text for keyword in rule["keywords"]):
+                response = rule["response"]
+                rule_id = rule["id"]
+                break
+        if response is None and re.search(r"\b(payment|payments|pay|wallet)\b", text):
+            response = (
+                "**Payment methods**\n"
+                "• Crypto: **USDT** or **LTC**\n"
+                "• Crypto ↔ INR exchange: use the exchange panel and open a private staff ticket.\n"
+                "• UPI references cannot be verified by this bot yet; ask staff to check them with the payment provider."
+            )
+            rule_id = 0
+        if response is None:
+            return
+        cooldown_key = (message.channel.id, message.author.id, rule_id)
+        now = utcnow().timestamp()
+        if now - self.reply_cooldowns.get(cooldown_key, 0) < 12:
+            return
+        self.reply_cooldowns[cooldown_key] = now
+        try:
+            await message.channel.send(response, allowed_mentions=discord.AllowedMentions.none())
+        except discord.HTTPException:
+            pass
 
     # ------------------------------------------------------ reaction giveaways
     @commands.Cog.listener()
@@ -2440,18 +2683,49 @@ async def start_web():
     await web.TCPSite(runner, "0.0.0.0", PORT).start()
 
 
+class CommandChannelTree(app_commands.CommandTree):
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if not interaction.guild or not COMMAND_CHANNEL_ID:
+            return True
+        if interaction.channel_id == COMMAND_CHANNEL_ID or is_staff(interaction.user):
+            return True
+        await interaction.response.send_message(
+            f"Member commands are available in <#{COMMAND_CHANNEL_ID}>.", ephemeral=True
+        )
+        return False
+
+
 class UnpaidCartBot(commands.Bot):
     def __init__(self):
         intents = discord.Intents.default()
         intents.members = True
         if os.getenv("PREFIX_COMMANDS", "true").lower() == "true":
             intents.message_content = True
-        super().__init__(command_prefix=os.getenv("COMMAND_PREFIX", "?"), intents=intents)
+        super().__init__(
+            command_prefix=os.getenv("COMMAND_PREFIX", "?"),
+            intents=intents,
+            tree_cls=CommandChannelTree,
+        )
 
     async def process_commands(self, message: discord.Message):
         if message.guild and (message.channel.id, message.author.id) in pending_msg_relays:
             return
-        await super().process_commands(message)
+        if message.author.bot:
+            return
+        ctx = await self.get_context(message)
+        if ctx.valid and ctx.command:
+            in_command_channel = bool(message.guild and message.channel.id == COMMAND_CHANNEL_ID)
+            if not in_command_channel and not is_staff(message.author):
+                try:
+                    await message.reply(
+                        f"Member commands are available in <#{COMMAND_CHANNEL_ID}>.",
+                        mention_author=False,
+                        delete_after=8,
+                    )
+                except discord.HTTPException:
+                    pass
+                return
+        await self.invoke(ctx)
 
     async def setup_hook(self):
         global pool
@@ -2473,7 +2747,7 @@ class UnpaidCartBot(commands.Bot):
         await pool.execute(SCHEMA)
         await start_web()
 
-        for v in (TicketPanel(), TicketControls(), PayView(), ReviewView(), DeliverView(), VouchView()):
+        for v in (TicketPanel(), TicketControls(), PayView(), ReviewView(), DeliverView(), VouchView(), ExchangePanelView()):
             self.add_view(v)
         await self.add_cog(Extras(self))
         await self.add_cog(Slots(self))
@@ -2527,6 +2801,185 @@ class UnpaidCartBot(commands.Bot):
 
 
 bot = UnpaidCartBot()
+
+
+@bot.group(name="autoreply", invoke_without_command=True)
+async def autoreply(ctx: commands.Context):
+    if not (ctx.guild and is_staff(ctx.author)):
+        return await ctx.send("Only staff and admins can manage auto-replies.")
+    await ctx.send(
+        "Usage: `?autoreply add keyword,keyword | response`, `?autoreply remove ID`, `?autoreply list`."
+    )
+
+
+@autoreply.command(name="add")
+async def autoreply_add(ctx: commands.Context, *, rule: str):
+    if not (ctx.guild and is_staff(ctx.author)):
+        return await ctx.send("Only staff and admins can manage auto-replies.")
+    if "|" not in rule:
+        return await ctx.send("Use `?autoreply add keyword,keyword | response`.")
+    keyword_part, response = (part.strip() for part in rule.split("|", 1))
+    keywords = list(dict.fromkeys(k.strip().casefold() for k in keyword_part.split(",") if k.strip()))
+    if not keywords or len(keywords) > 10 or any(len(k) > 80 for k in keywords):
+        return await ctx.send("Add 1–10 keywords, each 80 characters or fewer.")
+    if not response or len(response) > 1800:
+        return await ctx.send("Response must be 1–1,800 characters.")
+    rule_id = await db().fetchval(
+        "INSERT INTO auto_replies(keywords,response,created_by) VALUES($1,$2,$3) RETURNING id",
+        keywords, response, ctx.author.id,
+    )
+    await ctx.send(f"Auto-reply `#{rule_id}` added for: **{', '.join(keywords)}**.")
+
+
+@autoreply.command(name="remove")
+async def autoreply_remove(ctx: commands.Context, rule_id: int):
+    if not (ctx.guild and is_staff(ctx.author)):
+        return await ctx.send("Only staff and admins can manage auto-replies.")
+    result = await db().execute("DELETE FROM auto_replies WHERE id=$1", rule_id)
+    await ctx.send("Auto-reply removed." if result.endswith("1") else "No auto-reply with that ID.")
+
+
+@autoreply.command(name="list")
+async def autoreply_list(ctx: commands.Context):
+    if not (ctx.guild and is_staff(ctx.author)):
+        return await ctx.send("Only staff and admins can manage auto-replies.")
+    rows = await db().fetch("SELECT id,keywords,response FROM auto_replies ORDER BY id")
+    if not rows:
+        return await ctx.send("No custom auto-replies yet.")
+    lines = [f"`#{r['id']}` **{', '.join(r['keywords'])}** → {r['response'][:180]}" for r in rows]
+    await ctx.send(embed=discord.Embed(title="Custom Auto-Replies", description="\n".join(lines)[:4000], color=COLOR))
+
+
+@bot.command(name="txid", help="Check a transaction on BTC, LTC, ETH, DOGE, or DASH: ?txid btc <hash>")
+async def txid_check(ctx: commands.Context, network: str = "", transaction_hash: str = ""):
+    chains = {
+        "btc": ("btc", "Bitcoin", 8), "bitcoin": ("btc", "Bitcoin", 8),
+        "ltc": ("ltc", "Litecoin", 8), "litecoin": ("ltc", "Litecoin", 8),
+        "eth": ("eth", "Ethereum", 18), "ethereum": ("eth", "Ethereum", 18),
+        "doge": ("doge", "Dogecoin", 8), "dash": ("dash", "Dash", 8),
+    }
+    selected = chains.get(network.casefold())
+    if not selected or not transaction_hash:
+        return await ctx.send("Use `?txid btc <hash>` (also supports `ltc`, `eth`, `doge`, `dash`).")
+    chain, label, decimals = selected
+    txid = transaction_hash.strip()
+    if chain == "eth" and txid.startswith("0x"):
+        txid = txid[2:]
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", txid):
+        return await ctx.send("That transaction ID format doesn't look right for this network.")
+
+    params = {"token": os.getenv("BLOCKCYPHER_TOKEN", "")} if os.getenv("BLOCKCYPHER_TOKEN") else {}
+    timeout = aiohttp.ClientTimeout(total=12)
+    checking_msg = await ctx.send(f"{TX_LOADING_EMOJI} Checking the {label} network…")
+    try:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            if chain in {"btc", "ltc"}:
+                base = "https://mempool.space/api" if chain == "btc" else "https://litecoinspace.org/api"
+                async with session.get(f"{base}/tx/{txid}") as response:
+                    if response.status == 404:
+                        return await checking_msg.edit(content="That transaction wasn't found on the selected chain (or isn't indexed yet).", embed=None)
+                    if response.status == 429:
+                        return await checking_msg.edit(content="The public explorer is rate-limiting checks. Please try again shortly.", embed=None)
+                    if response.status >= 400:
+                        return await checking_msg.edit(content="The blockchain explorer is temporarily unavailable. Please try again later.", embed=None)
+                    raw = await response.json()
+                tx_status = raw.get("status") or {}
+                confirmations = 0
+                block_height = tx_status.get("block_height")
+                if tx_status.get("confirmed") and block_height:
+                    confirmations = 1
+                    try:
+                        async with session.get(f"{base}/blocks/tip/height") as tip_response:
+                            if tip_response.status == 200:
+                                tip_height = int(await tip_response.text())
+                                confirmations = max(tip_height - int(block_height) + 1, 1)
+                    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+                        pass
+                inputs = []
+                for item in raw.get("vin", []):
+                    address = ((item.get("prevout") or {}).get("scriptpubkey_address"))
+                    inputs.append({"addresses": [address] if address else []})
+                outputs = [
+                    {"addresses": [item["scriptpubkey_address"]] if item.get("scriptpubkey_address") else [], "value": item.get("value", 0)}
+                    for item in raw.get("vout", [])
+                ]
+                tx = {
+                    "confirmations": confirmations,
+                    "double_spend": False,
+                    "outputs": outputs,
+                    "inputs": inputs,
+                    "total": sum(int(item.get("value", 0)) for item in raw.get("vout", [])),
+                }
+            else:
+                url = f"https://api.blockcypher.com/v1/{chain}/main/txs/{txid}"
+                async with session.get(url, params=params) as response:
+                    if response.status == 404:
+                        return await checking_msg.edit(content="That transaction wasn't found on the selected chain (or isn't indexed yet).", embed=None)
+                    if response.status == 429:
+                        return await checking_msg.edit(content="The public explorer is rate-limiting checks. Please try again shortly.", embed=None)
+                    if response.status >= 400:
+                        return await checking_msg.edit(content="The blockchain explorer is temporarily unavailable. Please try again later.", embed=None)
+                    tx = await response.json()
+    except (aiohttp.ClientError, asyncio.TimeoutError):
+        return await checking_msg.edit(content="Couldn't reach the blockchain explorer. Please try again later.", embed=None)
+    except (ValueError, KeyError):
+        return await checking_msg.edit(content="The explorer returned an unreadable response. Please try again later.", embed=None)
+
+    confirmations = int(tx.get("confirmations") or 0)
+    double_spend = bool(tx.get("double_spend"))
+    status = "⚠️ Double-spend flagged" if double_spend else ("✅ Confirmed on-chain" if confirmations else "🟡 Seen, not yet confirmed")
+    divisor = Decimal(10) ** decimals
+    output_rows = tx.get("outputs") or []
+    output_lines = []
+    for output in output_rows[:4]:
+        address_list = output.get("addresses") or ([output["address"]] if output.get("address") else [])
+        address = address_list[0] if address_list else "Address unavailable"
+        amount = Decimal(str(output.get("value") or 0)) / divisor
+        output_lines.append(f"`{address}` · {display_decimal(amount, 8)} {chain.upper()}")
+    input_rows = tx.get("inputs") or []
+    senders = []
+    for item in input_rows[:3]:
+        addresses = item.get("addresses") or ([item["address"]] if item.get("address") else [])
+        if addresses and addresses[0] not in senders:
+            senders.append(addresses[0])
+    embed = discord.Embed(title=f"{label} Transaction Check", color=GREEN if confirmations and not double_spend else COLOR, timestamp=discord.utils.utcnow())
+    embed.add_field(name="Status", value=status, inline=True)
+    embed.add_field(name="Confirmations", value=f"{confirmations:,}", inline=True)
+    embed.add_field(name="Recorded output total", value=f"{display_decimal(Decimal(str(tx.get('total', 0))) / divisor, 8)} {chain.upper()}", inline=True)
+    embed.add_field(name="From", value="\n".join(f"`{a}`" for a in senders)[:1000] or "Not available", inline=False)
+    embed.add_field(name="Outputs", value="\n".join(output_lines)[:1000] or "Not available", inline=False)
+    link_chain = "btc" if chain == "btc" else chain
+    embed.add_field(name="Explorer", value=f"[Open transaction](https://live.blockcypher.com/{link_chain}/tx/{txid}/)", inline=False)
+    embed.set_footer(text="Public chain data only. Check the expected recipient and amount; this does not prove a payment belongs to your order.")
+    await checking_msg.edit(content=None, embed=embed)
+
+
+@bot.command(name="upi", help="UPI references need provider-side verification; don't post UTRs publicly.")
+async def upi_check(ctx: commands.Context, reference: Optional[str] = None):
+    if reference:
+        removed = True
+        if ctx.guild:
+            try:
+                await ctx.message.delete()
+            except discord.HTTPException:
+                removed = False
+        text = (
+            "**UPI status was not checked or confirmed.** The bot has no payment-provider connection, "
+            "so a reference alone cannot prove payment. Open a private staff ticket for a manual check; "
+            "do not post the reference again in public."
+        )
+        if not removed:
+            text += " I couldn't delete your public command; please remove it manually."
+        try:
+            await ctx.author.send(text)
+        except discord.HTTPException:
+            await ctx.send("UPI cannot be auto-verified yet. Please use a private staff ticket; don't share UTRs publicly.", delete_after=20)
+        return
+    await ctx.send(
+        "UPI status isn't connected to a provider. Open a private staff ticket for a manual check; "
+        "don't post UTRs in a public channel.",
+        delete_after=20,
+    )
 
 
 @bot.tree.command(name="msg", description="Send a message as the bot; custom and animated emojis work (admin only)")
@@ -2621,6 +3074,48 @@ async def msg_relay(interaction: discord.Interaction, channel: Optional[discord.
     if not deleted:
         status += " (Could not delete your original message: missing `Manage Messages` permission.)"
     await interaction.edit_original_response(content=status)
+
+
+@bot.tree.command(name="setup_exchange_panel", description="Post the C2I / I2C exchange panel (admin only)")
+async def setup_exchange_panel(interaction: discord.Interaction):
+    if not await admin_gate(interaction):
+        return
+    if not interaction.channel:
+        return await interaction.response.send_message("Run this in a server channel.", ephemeral=True)
+    embed = discord.Embed(
+        title=f"{BRAND_NAME}  /  EXCHANGE DESK",
+        description=(
+            "Choose an exchange direction to request a quote.\n\n"
+            "**C2I · Crypto → INR**\nShare your crypto coin and USD value.\n\n"
+            "**I2C · INR → Crypto**\nShare your INR amount and choose USDT or LTC.\n\n"
+            "Quotes use **1 USD = ₹100**; LTC uses a live indicative spot price. Estimates are reviewed by staff in a private ticket."
+        ),
+        color=COLOR,
+        timestamp=discord.utils.utcnow(),
+    )
+    embed.set_footer(text="I2C: USDT / LTC  •  C2I: coin's stated USD value  •  No funds move automatically")
+    await interaction.response.defer(ephemeral=True)
+    await interaction.channel.send(embed=embed, view=ExchangePanelView())
+    await interaction.followup.send("Exchange panel posted.", ephemeral=True)
+
+
+@bot.command(name="exchange_panel", help="Post the C2I/I2C exchange panel (admin only)")
+async def exchange_panel_prefix(ctx: commands.Context):
+    if not (ctx.guild and is_admin(ctx.author)):
+        return await ctx.send("Only admins can post the exchange panel.")
+    embed = discord.Embed(
+        title=f"{BRAND_NAME}  /  EXCHANGE DESK",
+        description=(
+            "Choose an exchange direction to request an estimate.\n\n"
+            "**C2I · Crypto → INR**\nShare your coin/token and its USD value.\n\n"
+            "**I2C · INR → Crypto**\nShare your INR amount and choose USDT or LTC.\n\n"
+            "Quotes use **1 USD = ₹100**; LTC uses a live indicative spot price. Estimates are reviewed by staff in a private ticket."
+        ),
+        color=COLOR,
+        timestamp=discord.utils.utcnow(),
+    )
+    embed.set_footer(text="I2C: USDT / LTC  ·  C2I: requester-supplied USD value  ·  No automatic transfers")
+    await ctx.send(embed=embed, view=ExchangePanelView())
 
 
 @bot.tree.command(name="setup_panel", description="Post the ticket panel (admin only)")
