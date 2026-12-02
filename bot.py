@@ -2135,6 +2135,10 @@ class Extras(commands.Cog):
     async def on_message(self, message: discord.Message):
         if not message.guild or message.author.bot or not message.content.strip():
             return
+        # /msg temporarily receives the admin's source message; don't let
+        # auto-replies leak an unrelated second message while it is relayed.
+        if (message.channel.id, message.author.id) in pending_msg_relays:
+            return
         prefix = self.bot.command_prefix
         if isinstance(prefix, str) and message.content.startswith(prefix):
             return
