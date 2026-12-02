@@ -21,12 +21,13 @@ A crypto-only private shop and community bot for the Unpaid Cart server. It incl
 ## Main commands
 
 - Prefix commands use `?`; user prefix and slash commands are limited to `COMMAND_CHANNEL_ID` (staff/admins are exempt).
+- `+shizu @member reason` records one vouch per member pair in `VOUCH_CHANNEL_ID`; `+shizu @member` shows the total and five recent vouches in the command channel.
 - Sellers set crypto payment details with `/set_payment`; buyer flows request blockchain transaction IDs.
 - `/setup_panel` — publish the ticket menu.
 - `/setup_exchange_panel` — post C2I/I2C quote buttons. C2I accepts a coin symbol and the user’s stated USD value; I2C supports USDT or LTC. Quotes use ₹100 per USD and LTC uses a live spot estimate. Confirmed requests open a private staff ticket; no funds move automatically.
 - `?txid <network> <hash>` — look up public on-chain details for BTC, LTC, ETH, DOGE, or DASH with an animated loading indicator. This reports chain status and public addresses only; it cannot identify people, and staff still needs to match the expected recipient and amount.
 - `?upi` — explains that UPI references are not automatically verified until a provider integration is configured.
-- `?autoreply add keyword,keyword | response`, `?autoreply remove ID`, `?autoreply list` — manage case-insensitive custom replies (staff/admin only). “Payment” terms have a built-in methods reply. The **Request a Middleman** category opens a private trade coordination ticket; it does not send members to another server.
+- `?autoreply add keyword,keyword | response`, `?autoreply remove ID`, `?autoreply list` — manage case-insensitive custom replies (staff/admin only). Messages containing `pay`, `payment`, or `payments` do not trigger auto-replies. The **Request a Middleman** category opens a private trade coordination ticket; it does not send members to another server.
 - `/giveaway start` — start a giveaway. Role and invite requirements are displayed for information only and never checked; anyone can react with 🎉 to enter or remove their reaction to leave.
 - `/ticket_add` and `/ticket_remove` — manage ticket access.
 - `/ticket_rename` and `/ticket_transcript` — rename a ticket or download its transcript without closing it.

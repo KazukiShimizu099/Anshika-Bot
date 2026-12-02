@@ -98,6 +98,13 @@ CREATE TABLE IF NOT EXISTS auto_replies(
     response TEXT NOT NULL,
     created_by BIGINT NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now());
+CREATE TABLE IF NOT EXISTS vouches(
+    id SERIAL PRIMARY KEY,
+    voucher_id BIGINT NOT NULL,
+    target_id BIGINT NOT NULL,
+    reason TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE(voucher_id, target_id));
 CREATE TABLE IF NOT EXISTS handled_message_actions(
     message_id BIGINT NOT NULL,
     action TEXT NOT NULL,
@@ -125,6 +132,7 @@ ALTER TABLE invite_joins ENABLE ROW LEVEL SECURITY;
 ALTER TABLE invite_bonus ENABLE ROW LEVEL SECURITY;
 ALTER TABLE giveaways ENABLE ROW LEVEL SECURITY;
 ALTER TABLE giveaway_entries ENABLE ROW LEVEL SECURITY;
+ALTER TABLE vouches ENABLE ROW LEVEL SECURITY;
 ALTER TABLE slots ENABLE ROW LEVEL SECURITY;
 """
 
@@ -2139,10 +2147,15 @@ class Extras(commands.Cog):
         # auto-replies leak an unrelated second message while it is relayed.
         if (message.channel.id, message.author.id) in pending_msg_relays:
             return
+        if re.match(r"^\+shizu(?:\s|$)", message.content, re.IGNORECASE):
+            return
         prefix = self.bot.command_prefix
         if isinstance(prefix, str) and message.content.startswith(prefix):
             return
         text = message.content.casefold()
+        # Payment related messages should not trigger automatic replies.
+        if re.search(r"\b(pay|payment|payments)\b", text):
+            return
         try:
             rules = await db().fetch("SELECT id, keywords, response FROM auto_replies ORDER BY id")
         except Exception as exc:
@@ -2155,14 +2168,6 @@ class Extras(commands.Cog):
                 response = rule["response"]
                 rule_id = rule["id"]
                 break
-        if response is None and re.search(r"\b(payment|payments|pay|wallet)\b", text):
-            response = (
-                "**Payment methods**\n"
-                "• Crypto: **USDT** or **LTC**\n"
-                "• Crypto ↔ INR exchange: use the exchange panel and open a private staff ticket.\n"
-                "• UPI references cannot be verified by this bot yet; ask staff to check them with the payment provider."
-            )
-            rule_id = 0
         if response is None:
             return
         if not await claim_message_action(message.id, "auto_reply"):
@@ -2739,6 +2744,12 @@ class UnpaidCartBot(commands.Bot):
             return
         if message.author.bot:
             return
+        shizu_match = re.match(r"^\+shizu(?:\s+(.*))?$", message.content.strip(), re.IGNORECASE | re.DOTALL)
+        if shizu_match:
+            if not message.guild or not await claim_message_action(message.id, "prefix_command"):
+                return
+            await self.handle_shizu(message, shizu_match.group(1) or "")
+            return
         ctx = await self.get_context(message)
         if ctx.valid and ctx.command:
             if not await claim_message_action(message.id, "prefix_command"):
@@ -2755,6 +2766,112 @@ class UnpaidCartBot(commands.Bot):
                     pass
                 return
         await self.invoke(ctx)
+
+    async def handle_shizu(self, message: discord.Message, args: str):
+        mentions = message.mentions
+        if len(mentions) != 1:
+            return await message.reply(
+                "Use `+shizu @member` to view vouches, or `+shizu @member reason` in the vouch channel to add one.",
+                mention_author=False,
+            )
+
+        target = message.guild.get_member(mentions[0].id)
+        if target is None:
+            return await message.reply("The person you vouch for must be a member of this server.", mention_author=False)
+        if target.bot:
+            return await message.reply("Vouches are for server members, not bots.", mention_author=False)
+        if target.id == message.author.id:
+            return await message.reply("You can't vouch for yourself.", mention_author=False)
+
+        mention_token = re.search(r"<@!?\d+>", args)
+        reason = (args[:mention_token.start()] + args[mention_token.end():]).strip() if mention_token else args.strip()
+        if len(reason) > 300:
+            return await message.reply("Keep the vouch reason to 300 characters or fewer.", mention_author=False)
+
+        channel_id = message.channel.id
+        if reason:
+            if not VOUCH_CHANNEL_ID:
+                return await message.reply(
+                    "Vouch channel isn't configured yet. Staff needs to set `VOUCH_CHANNEL_ID`.",
+                    mention_author=False,
+                )
+            if channel_id != VOUCH_CHANNEL_ID:
+                return await self._shizu_private_notice(
+                    message, f"Add vouches in <#{VOUCH_CHANNEL_ID}> using `+shizu @member reason`."
+                )
+
+            vouch_id = await db().fetchval(
+                "INSERT INTO vouches(voucher_id,target_id,reason) VALUES($1,$2,$3) "
+                "ON CONFLICT(voucher_id,target_id) DO NOTHING RETURNING id",
+                message.author.id, target.id, reason,
+            )
+            if vouch_id is None:
+                return await message.reply(
+                    f"You already left a vouch for {target.mention}; each member can vouch for them once.",
+                    mention_author=False,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+            embed = discord.Embed(
+                title="Vouch Added",
+                description=f"**Member:** {target.mention}\n**Vouched by:** {message.author.mention}\n**Reason:** {quote(reason)}",
+                color=COLOR,
+                timestamp=utcnow(),
+            )
+            embed.set_footer(text=f"Vouch #{vouch_id}  •  Unpaid Cart")
+            return await message.channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+
+        # A bare mention is a read-only profile lookup in the command or vouch channel.
+        allowed_lookup_channels = {COMMAND_CHANNEL_ID}
+        if VOUCH_CHANNEL_ID:
+            allowed_lookup_channels.add(VOUCH_CHANNEL_ID)
+        if channel_id not in allowed_lookup_channels:
+            destination = VOUCH_CHANNEL_ID or COMMAND_CHANNEL_ID
+            return await self._shizu_private_notice(
+                message, f"Use <#{destination}> for `+shizu @member` vouch lookups."
+            )
+
+        total = await db().fetchval("SELECT COUNT(*) FROM vouches WHERE target_id=$1", target.id)
+        recent = await db().fetch(
+            "SELECT voucher_id,reason,created_at FROM vouches WHERE target_id=$1 "
+            "ORDER BY created_at DESC,id DESC LIMIT 5",
+            target.id,
+        )
+        embed = discord.Embed(
+            title=f"Vouches for {target.display_name}",
+            description=f"**Total vouches:** `{total}`",
+            color=COLOR,
+            timestamp=utcnow(),
+        )
+        embed.set_thumbnail(url=target.display_avatar.url)
+        if recent:
+            for index, row in enumerate(recent, start=1):
+                when = int(row["created_at"].timestamp())
+                embed.add_field(
+                    name=f"Recent vouch {index}  •  <t:{when}:R>",
+                    value=f"**From:** <@{row['voucher_id']}>\n**Reason:** {quote(row['reason'])}",
+                    inline=False,
+                )
+        else:
+            embed.add_field(name="Recent vouches", value="No vouches recorded yet.", inline=False)
+        embed.set_footer(text="Vouch history  •  Unpaid Cart")
+        await message.channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+
+    async def _shizu_private_notice(self, message: discord.Message, content: str):
+        try:
+            await message.delete()
+        except discord.HTTPException:
+            pass
+        try:
+            await message.author.send(content)
+        except discord.HTTPException:
+            try:
+                await message.channel.send(
+                    f"{message.author.mention} {content}",
+                    delete_after=10,
+                    allowed_mentions=discord.AllowedMentions(users=True),
+                )
+            except discord.HTTPException:
+                pass
 
     async def setup_hook(self):
         global pool
