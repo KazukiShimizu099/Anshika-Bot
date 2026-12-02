@@ -98,6 +98,11 @@ CREATE TABLE IF NOT EXISTS auto_replies(
     response TEXT NOT NULL,
     created_by BIGINT NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now());
+CREATE TABLE IF NOT EXISTS handled_message_actions(
+    message_id BIGINT NOT NULL,
+    action TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY(message_id, action));
 CREATE TABLE IF NOT EXISTS slots(
     id SERIAL PRIMARY KEY,
     owner_id BIGINT NOT NULL,
@@ -139,6 +144,20 @@ WITH totals AS (
 # ------------------------------------------------------------------ helpers
 def db():
     return pool
+
+
+async def claim_message_action(message_id: int, action: str) -> bool:
+    claimed = await db().fetchval(
+        "INSERT INTO handled_message_actions(message_id,action) VALUES($1,$2) "
+        "ON CONFLICT DO NOTHING RETURNING message_id",
+        message_id,
+        action,
+    )
+    if claimed and message_id % 128 == 0:
+        await db().execute(
+            "DELETE FROM handled_message_actions WHERE created_at < now() - interval '7 days'"
+        )
+    return claimed is not None
 
 
 def utcnow():
@@ -1049,6 +1068,8 @@ class Slots(commands.Cog):
             return
 
         if is_admin(message.author) and message.author.id != slot["owner_id"]:
+            return
+        if not await claim_message_action(message.id, "slot_ping"):
             return
 
         try:
@@ -2140,6 +2161,8 @@ class Extras(commands.Cog):
             rule_id = 0
         if response is None:
             return
+        if not await claim_message_action(message.id, "auto_reply"):
+            return
         cooldown_key = (message.channel.id, message.author.id, rule_id)
         now = utcnow().timestamp()
         if now - self.reply_cooldowns.get(cooldown_key, 0) < 12:
@@ -2714,6 +2737,8 @@ class UnpaidCartBot(commands.Bot):
             return
         ctx = await self.get_context(message)
         if ctx.valid and ctx.command:
+            if not await claim_message_action(message.id, "prefix_command"):
+                return
             in_command_channel = bool(message.guild and message.channel.id == COMMAND_CHANNEL_ID)
             if not in_command_channel and not is_staff(message.author):
                 try:
