@@ -5,7 +5,7 @@ A crypto-only private shop and community bot for the Unpaid Cart server. It incl
 ## Setup
 
 1. Install Python 3.11 or newer and create a PostgreSQL database.
-2. In the Discord Developer Portal, enable **Server Members Intent** and **Message Content Intent** for the bot. Invite it with the `bot` and `applications.commands` scopes. Give it the permissions needed for private tickets, embeds, message management, reactions, and role assignment.
+2. In the Discord Developer Portal, enable **Server Members Intent** and **Message Content Intent** for the bot. Invite it with the `bot` and `applications.commands` scopes. Give it the permissions needed for private tickets, embeds, message management, reactions, and role assignment. Invite attribution also needs **Manage Server** to read invite-use counts and **Manage Channels** for invite create/delete cache events; the bot enables Discord's Guild Invites intent.
 3. Copy `.env.example` to `.env` (or edit the included `.env`) and fill in your bot token, PostgreSQL connection URI, server ID, and the IDs for roles/channels/categories in your own server. `DATABASE_URL` must begin with `postgresql://` or `postgres://`. If using Supabase, click **Connect** in the project dashboard and copy a PostgreSQL connection URI; do not use the `https://` project/API URL. In Render, set this under **Environment** and redeploy. IDs are intentionally not copied from the source bot.
 4. Install and run:
 

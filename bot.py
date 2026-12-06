@@ -5,10 +5,11 @@ import math
 import os
 import random
 import re
-import aiohttp
+from collections import deque
 from decimal import Decimal, InvalidOperation
 from typing import Literal, Optional
 
+import aiohttp
 import asyncpg
 import discord
 from aiohttp import web
@@ -1785,7 +1786,10 @@ async def refresh_invites(guild: discord.Guild):
         invs = await guild.invites()
     except (discord.Forbidden, discord.HTTPException):
         return None
-    return {i.code: (i.uses or 0, i.inviter.id if i.inviter else None) for i in invs}
+    return {
+        i.code: (i.uses or 0, i.inviter.id if i.inviter else None, i.max_uses or 0)
+        for i in invs
+    }
 
 
 async def invite_stats(user_id: int) -> dict:
@@ -2131,6 +2135,9 @@ class Extras(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self.invite_cache = {}
+        self.invite_cache_ready = False
+        self.invite_lock = asyncio.Lock()
+        self.pending_invite_uses = deque()
         self.reply_cooldowns = {}
 
     async def cog_load(self):
@@ -2227,50 +2234,100 @@ class Extras(commands.Cog):
                     await refresh_giveaway_embed(guild, gw)
 
     # ------------------------------------------------------ invite tracking
+    def _queue_invite_uses(self, code: str, inviter_id: Optional[int], count: int):
+        if inviter_id is not None:
+            self.pending_invite_uses.extend((code, inviter_id) for _ in range(min(count, 1000)))
+
+    async def _consume_invite_join(self, guild: discord.Guild):
+        # Serializing the API snapshot and cache update prevents overlapping join
+        # handlers from reading the same delta and dropping one attribution.
+        async with self.invite_lock:
+            new = await refresh_invites(guild)
+            if new is not None:
+                if not self.invite_cache_ready:
+                    # The first snapshot is a baseline, not newly used invites.
+                    self.invite_cache = new
+                    self.invite_cache_ready = True
+                else:
+                    old = self.invite_cache
+                    for code, (uses, inviter_id, _max_uses) in new.items():
+                        previous_uses = old.get(code, (0, inviter_id, 0))[0]
+                        if uses > previous_uses:
+                            self._queue_invite_uses(code, inviter_id, uses - previous_uses)
+
+                    # Discord removes an invite after its final allowed use.
+                    # Recover exhausted one-use deltas even when several such
+                    # links disappear between consecutive join events.
+                    missing = [code for code in old if code not in new]
+                    for code in missing:
+                        previous_uses, inviter_id, max_uses = old[code]
+                        if max_uses > 0 and previous_uses < max_uses <= previous_uses + 1:
+                            self._queue_invite_uses(code, inviter_id, 1)
+                    self.invite_cache = new
+
+            if self.pending_invite_uses:
+                return self.pending_invite_uses.popleft()
+            return None, None
+
     @commands.Cog.listener()
     async def on_ready(self):
         guild = self.bot.get_guild(GUILD_ID)
         if guild:
-            cache = await refresh_invites(guild)
-            if cache is None:
-                print("Invite tracking is off: I need the Manage Server permission.", flush=True)
-            else:
-                self.invite_cache = cache
+            async with self.invite_lock:
+                cache = await refresh_invites(guild)
+                self.pending_invite_uses.clear()
+                if cache is None:
+                    self.invite_cache_ready = False
+                    print(
+                        "Invite attribution unavailable: grant the bot Manage Server permission "
+                        "so it can read invite-use counts.",
+                        flush=True,
+                    )
+                else:
+                    self.invite_cache = cache
+                    self.invite_cache_ready = True
 
     @commands.Cog.listener()
     async def on_invite_create(self, invite: discord.Invite):
         if invite.guild and invite.guild.id == GUILD_ID:
-            self.invite_cache[invite.code] = (invite.uses or 0, invite.inviter.id if invite.inviter else None)
+            async with self.invite_lock:
+                # New invites start at zero; a use that happens before this
+                # gateway event is handled will be caught by the next snapshot.
+                self.invite_cache.setdefault(
+                    invite.code,
+                    (0, invite.inviter.id if invite.inviter else None, invite.max_uses or 0),
+                )
+
+    @commands.Cog.listener()
+    async def on_invite_delete(self, invite: discord.Invite):
+        if invite.guild and invite.guild.id == GUILD_ID:
+            async with self.invite_lock:
+                cached = self.invite_cache.get(invite.code)
+                used = invite.uses
+                if cached and used is not None and used > cached[0]:
+                    self._queue_invite_uses(invite.code, cached[1], used - cached[0])
+                    self.invite_cache.pop(invite.code, None)
 
     @commands.Cog.listener()
     async def on_member_join(self, member: discord.Member):
-        if member.bot or member.guild.id != GUILD_ID:
+        if member.guild.id != GUILD_ID:
             return
-        new = await refresh_invites(member.guild)
-        code = inviter_id = None
-        if new is not None:
-            old = self.invite_cache
-            for c, (uses, inv) in new.items():
-                if uses > old.get(c, (0, None))[0]:
-                    code, inviter_id = c, inv
-                    break
-            if code is None:
-                missing = [c for c in old if c not in new]
-                if len(missing) == 1:
-                    code = missing[0]
-                    inviter_id = old[code][1]
-            self.invite_cache = new
+        code, inviter_id = await self._consume_invite_join(member.guild)
+        if member.bot:
+            return
 
-        seen_before = await db().fetchval("SELECT 1 FROM invite_joins WHERE member_id=$1", member.id)
-        rejoined = bool(seen_before)
+        previous = await db().fetchrow(
+            "SELECT inviter_id,code FROM invite_joins WHERE member_id=$1", member.id
+        )
+        rejoined = previous is not None
         age_days = (utcnow() - member.created_at).days
         fake = age_days < FAKE_DAYS or inviter_id == member.id
 
         await db().execute(
             """INSERT INTO invite_joins(member_id, inviter_id, code, fake, rejoined) VALUES($1,$2,$3,$4,$5)
                ON CONFLICT (member_id) DO UPDATE SET
-                   inviter_id=EXCLUDED.inviter_id,
-                   code=EXCLUDED.code,
+                   inviter_id=COALESCE(invite_joins.inviter_id, EXCLUDED.inviter_id),
+                   code=COALESCE(invite_joins.code, EXCLUDED.code),
                    joined_at=now(),
                    left_server=FALSE,
                    fake=EXCLUDED.fake,
@@ -2731,6 +2788,7 @@ class UnpaidCartBot(commands.Bot):
     def __init__(self):
         intents = discord.Intents.default()
         intents.members = True
+        intents.invites = True
         if os.getenv("PREFIX_COMMANDS", "true").lower() == "true":
             intents.message_content = True
         super().__init__(
