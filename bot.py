@@ -1784,7 +1784,11 @@ class PaymentModal(discord.ui.Modal, title="Your Crypto Payment Details"):
 async def refresh_invites(guild: discord.Guild):
     try:
         invs = await guild.invites()
-    except (discord.Forbidden, discord.HTTPException):
+    except discord.Forbidden:
+        print("[invites] Cannot read invite uses; grant the bot Manage Server permission.", flush=True)
+        return None
+    except discord.HTTPException as exc:
+        print(f"[invites] Invite list request failed with HTTP {exc.status}.", flush=True)
         return None
     return {
         i.code: (i.uses or 0, i.inviter.id if i.inviter else None, i.max_uses or 0)
@@ -2241,6 +2245,8 @@ class Extras(commands.Cog):
     async def _consume_invite_join(self, guild: discord.Guild):
         # Serializing the API snapshot and cache update prevents overlapping join
         # handlers from reading the same delta and dropping one attribution.
+        # Let Discord finish updating invite-use counts before taking the snapshot.
+        await asyncio.sleep(1.2)
         async with self.invite_lock:
             new = await refresh_invites(guild)
             if new is not None:
@@ -2271,21 +2277,25 @@ class Extras(commands.Cog):
 
     @commands.Cog.listener()
     async def on_ready(self):
+        print(
+            f"[invites] Gateway intents: members={self.bot.intents.members}, "
+            f"invites={self.bot.intents.invites}; enable Server Members Intent in the Developer Portal.",
+            flush=True,
+        )
         guild = self.bot.get_guild(GUILD_ID)
-        if guild:
-            async with self.invite_lock:
-                cache = await refresh_invites(guild)
-                self.pending_invite_uses.clear()
-                if cache is None:
-                    self.invite_cache_ready = False
-                    print(
-                        "Invite attribution unavailable: grant the bot Manage Server permission "
-                        "so it can read invite-use counts.",
-                        flush=True,
-                    )
-                else:
-                    self.invite_cache = cache
-                    self.invite_cache_ready = True
+        if guild is None:
+            print(f"[invites] Could not initialize: GUILD_ID={GUILD_ID} is not in the bot's server cache.", flush=True)
+            return
+        async with self.invite_lock:
+            cache = await refresh_invites(guild)
+            self.pending_invite_uses.clear()
+            if cache is None:
+                self.invite_cache_ready = False
+                print("[invites] Tracking cannot attribute joins until the invite permission is fixed.", flush=True)
+            else:
+                self.invite_cache = cache
+                self.invite_cache_ready = True
+                print(f"[invites] Ready; cached {len(cache)} active invite(s).", flush=True)
 
     @commands.Cog.listener()
     async def on_invite_create(self, invite: discord.Invite):
@@ -2333,6 +2343,11 @@ class Extras(commands.Cog):
                    fake=EXCLUDED.fake,
                    rejoined=TRUE""",
             member.id, inviter_id, code, fake, rejoined,
+        )
+        print(
+            f"[invites] join member={member.id} inviter={inviter_id or 'unknown'} "
+            f"code={code or 'unknown'} fake={fake} rejoined={rejoined}",
+            flush=True,
         )
 
         ch = member.guild.get_channel(INVITE_LOG_CHANNEL_ID) if INVITE_LOG_CHANNEL_ID else None
